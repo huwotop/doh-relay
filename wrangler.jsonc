@@ -17,8 +17,12 @@
   //   npx wrangler secret put DOH_SECRET
   "vars": {
     "UPSTREAM_PRIMARY": "https://dns.google/dns-query",
-    "UPSTREAM_FALLBACK": "https://cloudflare-dns.com/dns-query",
+    "UPSTREAM_FALLBACK": "https://dns12.quad9.net/dns-query",
     "UPSTREAM_TIMEOUT_MS": "3000",
-    "RATE_PER_MIN": "120"
+    "RATE_PER_MIN": "120",
+    // ECS 默认关闭主动注入，只透传调用方自带 ECS；也可改 client，
+    // 或 fixed 并同时填写 ECS_SUBNET。单个上游组也可用 ?ecs=client 开启。
+    "ECS_MODE": "off",
+    "ECS_SUBNET": ""
   }
 }

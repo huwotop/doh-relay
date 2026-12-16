@@ -2,8 +2,9 @@
 
 部署在 Serverless 边缘平台上的 **DNS over HTTPS（DoH）中转服务**。同一份代码可以部署到 Vercel Functions 或 Cloudflare Workers，对外提供标准 DoH 接口，为自建 DNS 解析器或客户端提供海外解析出口。
 
-- **纯透传** — 请求原样转发给上游 DoH，不解析、不改写、不注入 ECS
+- **默认透传** — 默认原样转发调用方自带的 ECS，不主动注入；需要时可按请求或环境变量开启 ECS
 - **不做分流** — 区域分流由调用方决定，本服务只负责转发
+- **ECS 感知缓存** — 缓存键包含 ECS 网段，同一域名带不同 ECS、或不带 ECS 时不会串缓存
 - **内置能力** — 实例内 TTL 缓存、按客户端 IP 限流、上游自动故障切换
 - **双平台** — 核心逻辑与平台无关，两个平台共用同一份代码
 - **零依赖** — 没有第三方包，不需要构建步骤
@@ -33,6 +34,9 @@ wrangler.jsonc      ← Workers 配置
 | `GET` / `POST` | `/<DOH_SECRET>/dns-query` | 主入口。`POST` 需 `Content-Type: application/dns-message` |
 | `GET` | `/<DOH_SECRET>/dns-query?dns=<base64url>` | RFC 8484 的 GET 形式 |
 | `GET` | `/<DOH_SECRET>/dns-query?name=example.com&type=A` | 调试用，由服务端构造查询 |
+| `GET` / `POST` | `/<DOH_SECRET>/dns-query?ecs=client` | 按客户端公网 IP 注入 ECS（IPv4 截断到 `/24`，IPv6 到 `/48`） |
+| `GET` / `POST` | `/<DOH_SECRET>/dns-query?ecs=1.2.3.0/24` | 注入指定 ECS 网段，并替换调用方自带 ECS |
+| `GET` / `POST` | `/<DOH_SECRET>/dns-query?ecs=off` | 移除调用方自带 ECS |
 | `GET` | `/dns-query?secret=<DOH_SECRET>` | 直连形式，路径带密钥不可用时使用 |
 | `GET` | `/api/health` 或 `/health` | 健康检查，返回 JSON |
 
@@ -44,11 +48,36 @@ wrangler.jsonc      ← Workers 配置
 |---|---|---|---|
 | `DOH_SECRET` | 是 | 无 | 路径中的密钥。**为空时路径不受保护**，仅会打警告 |
 | `UPSTREAM_PRIMARY` | 否 | `https://dns.google/dns-query` | 主上游 |
-| `UPSTREAM_FALLBACK` | 否 | `https://cloudflare-dns.com/dns-query` | 备用上游 |
+| `UPSTREAM_FALLBACK` | 否 | `https://dns12.quad9.net/dns-query` | 备用上游（Quad9 无威胁拦截 + ECS） |
 | `UPSTREAM_TIMEOUT_MS` | 否 | `3000` | 单个上游超时（毫秒） |
 | `RATE_PER_MIN` | 否 | `120` | 每客户端 IP 每分钟请求上限 |
+| `ECS_MODE` | 否 | `off` | `off` 只透传调用方 ECS；`client` 按客户端公网 IP 注入；`fixed` 注入 `ECS_SUBNET` |
+| `ECS_SUBNET` | `ECS_MODE=fixed` 时必填 | 无 | 固定 ECS 网段，如 `1.2.3.0/24` 或 `240e:1234:5678::/48`；不写前缀时 IPv4 默认 `/24`、IPv6 默认 `/48` |
 
 密钥生成：`openssl rand -hex 16`。用平台的环境变量 / secret 机制注入。
+
+## ECS 用法
+
+ECS 会把客户端大致网段告诉上游，让上游按客户端所在地分配 CDN 节点。默认 `ECS_MODE=off` 时，本服务不主动注入，只透传调用方已经带上的 ECS；缓存仍会按 ECS 网段隔离。
+
+同一部署同时服务“代理组”和“ECS 组”时，推荐只在 ECS 组的上游 URL 后加参数，代理组保持原 URL：
+
+```text
+# 国外代理组：不带 ECS，上游按中转出口所在地分配节点
+https://<地址>/<DOH_SECRET>/dns-query
+
+# 国外 ECS 组：按调用方公网 IP 注入 ECS，上游按客户端所在地分配节点
+https://<地址>/<DOH_SECRET>/dns-query?ecs=client
+```
+
+规则：
+
+- `?ecs=client` 只在查询没有 ECS 时注入；调用方已经带 ECS（包括 source-prefix `0` 的 opt-out）时原样保留。
+- `?ecs=<网段>` 是显式指定，会替换调用方自带 ECS；非法网段返回 `400`。
+- `?ecs=off` 会移除调用方自带 ECS，适合某个上游组强制不要 ECS 的场景。
+- URL 参数优先于 `ECS_MODE`。整个部署都只服务 ECS 组时，也可设置 `ECS_MODE=client`，或用 `ECS_MODE=fixed` + `ECS_SUBNET` 固定网段。
+- `client` 模式只注入公网地址；私网、回环、CGNAT 等地址不会注入。IPv4 截断到 `/24`、IPv6 截断到 `/48`，不把完整客户端 IP 发给上游。
+- 主上游 Google DoH 与备用上游 Quad9 `dns12` 都支持 ECS；`dns12` 是 Quad9 的“无威胁拦截 + ECS”服务，不会额外过滤域名。Quad9 DoH 要求 HTTP/2 或更高版本，当前 Vercel Node 26 与 Cloudflare Workers 的 `fetch` 均可使用。
 
 ## 部署到 Vercel
 
@@ -101,7 +130,7 @@ Vercel 侧对应 `vercel dev`。查看线上日志用 `npx wrangler tail`。
 ```bash
 # 1. 健康检查
 curl https://<地址>/api/health
-# 期望 {"ok":true,"platform":"...","region":"...","upstream":"...","fallback":"..."}
+# 期望 {"ok":true,"platform":"...","region":"...","upstream":"...","fallback":"...","ecs_mode":"off","ecs_subnet_configured":false}
 
 # 2. 真实查询（返回二进制 DNS 报文，不是 JSON）
 curl -s "https://<地址>/<DOH_SECRET>/dns-query?name=example.com&type=A" | xxd | head
@@ -120,7 +149,7 @@ curl -w "%{time_total}\n" -o /dev/null -s https://<地址>/api/health
 - **不要公开中转地址。** 地址泄露后被滥用会烧掉额度（Vercel 超额暂停到下个周期，Workers 超额直接返回 1027）。仓库建议设为私有。
 - **缓存和限流都是实例内内存。** 函数实例或 isolate 回收后即清空，跨实例不共享。它们只用于减少上游调用，不能当作可靠的配额控制。
 - **上游超时策略**：每上游只尝试一次，最坏 `3s + 3s = 6s` 返回。两个上游都失败时返回 SERVFAIL 报文而非挂起，调用方可以自行 fallback。
-- **Workers 免费版 CPU 上限 10ms/请求。** 当前逻辑只遍历 DNS 报文头部和记录，实测远低于上限，但不要往里加重型处理（大报文改写、ECS 注入等）。
+- **Workers 免费版 CPU 上限 10ms/请求。** 当前逻辑只遍历 DNS 报文头部、记录和 EDNS 选项，ECS 注入也只是小报文拼接；不要再往里加重型处理。
 - **不要设置 `Connection: close` 等逐跳头部。** Workers 与 Node 对这类头部的处理不一致，代码中已省略。
 - **平台条款风险**：Cloudflare 会限制把 Workers 当作纯代理/隧道使用。DoH 报文体积很小，不属于带宽滥用，但若被判定为纯代理服务，可能被限流。
 - **免费额度的出口 IP 是共享的**，上游 DoH 服务对这些 IP 的策略可能变化；出现大面积失败时先检查上游是否可用。
