@@ -9,7 +9,7 @@
 //   /dns-query?secret=...       备选，直连调试用
 //   /api/health  或  /health    状态检查
 //
-// 当前主线路是 Vercel（regions: hkg1 香港），Workers 仅作备份。
+// 当前主线路是 Vercel（regions: hnd1 东京），Workers 仅作备份。
 // Vercel 边缘缓存头由 ctx.platform === 'vercel' 控制，Workers 不会返回，
 // 这里显式传 'cloudflare-workers'，与 /health 的标识保持一致。
 //

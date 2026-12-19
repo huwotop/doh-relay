@@ -1,6 +1,6 @@
 # DoH 中转
 
-部署在 Vercel Functions 上的 **DNS over HTTPS（DoH）中转服务**，对外提供标准 DoH 接口，为自建 DNS 解析器或客户端提供海外解析出口。以 Vercel 部署为主线路（函数区域 `hkg1` 香港），Cloudflare Workers 适配层与配置同步保留作备份。
+部署在 Vercel Functions 上的 **DNS over HTTPS（DoH）中转服务**，对外提供标准 DoH 接口，为自建 DNS 解析器或客户端提供海外解析出口。以 Vercel 部署为主线路（函数区域 `hnd1` 东京），Cloudflare Workers 适配层与配置同步保留作备份。
 
 - **默认透传** — 默认原样转发调用方自带的 ECS，不主动注入；需要时可按请求或环境变量开启 ECS
 - **不做分流** — 区域分流由调用方决定，本服务只负责转发
@@ -86,7 +86,26 @@ https://<地址>/<DOH_SECRET>/dns-query?ecs=client
 1. 把仓库导入 Vercel，Framework Preset 选 **Other**（无构建步骤）。
 2. Settings → Environment Variables 添加 `DOH_SECRET`（其余变量可选）。
 3. 加完变量后 **Redeploy 一次**，环境变量才会生效。
-4. Settings → Functions → Function Region 选 **Hong Kong (hkg1)**。`vercel.json` 已写 `regions: ["hkg1"]`，默认区域是美国东部，不改会多出约 200ms。香港离大陆用户最近，配合下面的边缘缓存，命中时直接在香港 PoP 返回、不回源函数；未命中时函数也在香港本地执行，不再绕东京（hnd1）。代价是 hkg1 底层为 AWS opt-in 区，对等质量与容量优先级低于东京，晚高峰可能有抖动，如观察到延迟不稳可随时切回 `hnd1`。
+4. Settings → Functions → Function Region 选 **Tokyo (hnd1)**。`vercel.json` 已写 `regions: ["hnd1"]`，默认区域是美国东部，不改会多出约 200ms。选择东京而非香港（`hkg1`）的原因见下面「为什么选东京」。
+
+### 为什么选东京（`hnd1`）而不是香港（`hkg1`）
+
+| 维度 | 东京 `hnd1` | 香港 `hkg1` |
+|---|---|---|
+| 大陆接入 RTT | 约 41ms，晚高峰有抖动但可控 | 约 27ms，平时更低 |
+| 区域→上游链路 | AWS `ap-northeast-1`，对等与 anycast 成熟，到 Google/Quad9 稳定 | AWS `ap-east-1` 是 opt-in 区，对等质量与容量优先级靠后 |
+| 平台容灾优先级 | 高，故障切换排序靠前 | 低（历史记录为 P16），平台级问题恢复更慢 |
+| 受限区风险 | 无已知限制 | 曾有海外服务把 hkg1 当受限区 |
+| 边缘缓存的实际收益 | 取决于客户端是否 `GET` + DNS ID=0 | 同左，区域本身不影响命中条件 |
+
+选择东京的核心原因，是**香港的主要优势（更低的接入延迟）在这个项目里没有想象中大，而它的劣势是实打实的**：
+
+1. **边缘缓存并未真正命中。** 上线香港 + `s-maxage` 后，实测 Vercel 近 11 天 `request_hit_count` 全为 `0`，CDN 请求数与函数调用数几乎 1:1（56,251 : 54,983）。原因通常是客户端走了 `POST` 或 DNS ID 非 0，不满足缓存条件。既然请求仍然每次回源函数，香港「命中时边缘直接返回」的利好就没兑现，剩下的就是函数区域到上游的链路质量——这一项东京明确更稳。
+2. **hkg1 是 AWS opt-in 区。** 对等带宽与容量优先级低于东京，晚高峰小包多往返的 DoH 查询对抖动敏感，体验反而可能劣于东京。
+3. **平台优先级与受限区风险。** hkg1 在 Vercel 区域故障切换排序中靠后，且历史上出现过被海外服务当受限区的情况；东京没有这类已知问题。
+4. **延迟差可用缓存和客户端行为对冲。** 东京比香港多约 10–20ms 接入 RTT，但上游解析本身要几十毫秒，这个差值在总延迟里占比很小；而稳定性对 DNS 这种高频小查询更重要。
+
+> 这是一个可逆决策。若后续客户端改为 `GET` + DNS ID=0、边缘缓存真正命中，香港的价值会上升，届时把 `regions` 改回 `hkg1` 并重新部署即可。
 5. 部署完成后地址为 `https://<项目名>.vercel.app/<DOH_SECRET>/dns-query`。
 
 ## 部署到 Cloudflare Workers
@@ -121,11 +140,11 @@ Vercel 侧对应 `vercel dev`。查看线上日志用 `npx wrangler tail`。
 | | Vercel Hobby | Cloudflare Workers Free |
 |---|---|---|
 | 额度 | 100 万调用/月、100GB 带宽、4 CPU 小时/月，超额暂停不扣费 | 10 万请求/天，CPU 10ms/次，超额返回 1027 |
-| 出口位置 | 可固定为 `hkg1` 香港，离大陆用户近；边缘缓存命中时不进函数 | 离客户端最近的边缘节点，不固定 |
+| 出口位置 | 可固定为 `hnd1` 东京，链路稳定、可预期；边缘缓存命中时不进函数 | 离客户端最近的边缘节点，不固定 |
 | 自定义域名 | 支持 CNAME 接入任意 DNS | 要求域名 NS 托管在 Cloudflare |
 | 日志 | Dashboard → Logs | Workers Logs + `wrangler tail` |
 
-个人量级（每天几千次查询）在两边都远低于额度。当前主线路是 Vercel + 香港区域，兼顾大陆延迟和边缘缓存；Workers 仅作备份，配置与 Vercel 侧保持同步，需要时 `npx wrangler deploy` 即可启用。也可以两个都部署，在上游配置里互为主备——当作纯代理使用时仍需留意 Workers 的平台条款风险。
+个人量级（每天几千次查询）在两边都远低于额度。当前主线路是 Vercel + 东京区域，换取稳定的上游链路和平台优先级；Workers 仅作备份，配置与 Vercel 侧保持同步，需要时 `npx wrangler deploy` 即可启用。也可以两个都部署，在上游配置里互为主备——当作纯代理使用时仍需留意 Workers 的平台条款风险。
 
 ## 验证部署
 

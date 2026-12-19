@@ -1,5 +1,5 @@
 {
-  // Cloudflare Workers 配置（备份线路）。Vercel 是主线路，区域为 hkg1 香港，
+  // Cloudflare Workers 配置（备份线路）。Vercel 是主线路，区域为 hnd1 东京，
   // 读的是 vercel.json，与这里完全独立。两份配置的 vars 保持一致，便于切换。
   // 部署：npx wrangler deploy
   // 本地：npx wrangler dev        （密钥放 .dev.vars）
