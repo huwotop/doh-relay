@@ -1,5 +1,6 @@
 {
-  // Cloudflare Workers 配置。Vercel 部署完全不受影响，读的是 vercel.json。
+  // Cloudflare Workers 配置（备份线路）。Vercel 是主线路，区域为 hkg1 香港，
+  // 读的是 vercel.json，与这里完全独立。两份配置的 vars 保持一致，便于切换。
   // 部署：npx wrangler deploy
   // 本地：npx wrangler dev        （密钥放 .dev.vars）
   "$schema": "https://unpkg.com/wrangler/config-schema.json",
@@ -23,6 +24,10 @@
     // ECS 默认关闭主动注入，只透传调用方自带 ECS；也可改 client，
     // 或 fixed 并同时填写 ECS_SUBNET。单个上游组也可用 ?ecs=client 开启。
     "ECS_MODE": "off",
-    "ECS_SUBNET": ""
+    "ECS_SUBNET": "",
+    // 以下两项是 Vercel 边缘缓存 TTL，Workers 侧不产生缓存头，
+    // 但与 lib/doh.js 的配置项保持一致，两边环境变量表完全对齐。
+    "CDN_TTL_MIN": "30",
+    "CDN_TTL_MAX": "300"
   }
 }

@@ -9,6 +9,10 @@
 //   /dns-query?secret=...       备选，直连调试用
 //   /api/health  或  /health    状态检查
 //
+// 当前主线路是 Vercel（regions: hkg1 香港），Workers 仅作备份。
+// Vercel 边缘缓存头由 ctx.platform === 'vercel' 控制，Workers 不会返回，
+// 这里显式传 'cloudflare-workers'，与 /health 的标识保持一致。
+//
 // 为什么用 .mjs：仓库 package.json 没有 "type":"module"，Node 会把 .js 当
 // CommonJS（本地测试要 import 这个入口），而 Wrangler 的模块格式入口必须是
 // ESM。.mjs 两边都认，省掉一个嵌套 package.json。
@@ -53,6 +57,7 @@ export default {
       secret,
       body: async () => new Uint8Array(await request.arrayBuffer()),
       env,
+      platform: 'cloudflare-workers',
     });
     return toResponse(out);
   },

@@ -1,12 +1,12 @@
 # DoH 中转
 
-部署在 Serverless 边缘平台上的 **DNS over HTTPS（DoH）中转服务**。同一份代码可以部署到 Vercel Functions 或 Cloudflare Workers，对外提供标准 DoH 接口，为自建 DNS 解析器或客户端提供海外解析出口。
+部署在 Vercel Functions 上的 **DNS over HTTPS（DoH）中转服务**，对外提供标准 DoH 接口，为自建 DNS 解析器或客户端提供海外解析出口。以 Vercel 部署为主线路（函数区域 `hkg1` 香港），Cloudflare Workers 适配层与配置同步保留作备份。
 
 - **默认透传** — 默认原样转发调用方自带的 ECS，不主动注入；需要时可按请求或环境变量开启 ECS
 - **不做分流** — 区域分流由调用方决定，本服务只负责转发
 - **ECS 感知缓存** — 缓存键包含 ECS 网段，同一域名带不同 ECS、或不带 ECS 时不会串缓存
 - **内置能力** — 实例内 TTL 缓存、按客户端 IP 限流、上游自动故障切换
-- **双平台** — 核心逻辑与平台无关，两个平台共用同一份代码
+- **Vercel 边缘缓存** — GET 且 DNS ID=0、非 client ECS 时返回 `s-maxage`，重复查询在边缘命中，不再回源函数
 - **零依赖** — 没有第三方包，不需要构建步骤
 
 ## 目录结构
@@ -40,7 +40,7 @@ wrangler.jsonc      ← Workers 配置
 | `GET` | `/dns-query?secret=<DOH_SECRET>` | 直连形式，路径带密钥不可用时使用 |
 | `GET` | `/api/health` 或 `/health` | 健康检查，返回 JSON |
 
-响应为 `application/dns-message` 二进制报文，`Cache-Control: no-store`。密钥不匹配返回 `404`，触发限流返回 `429`，两个上游都失败返回 `SERVFAIL` 报文。
+响应为 `application/dns-message` 二进制报文。Vercel 上仅对 `GET` + DNS ID=0 + 非 `ecs=client` 的请求返回 `Cache-Control: public, max-age=0, s-maxage=<TTL>` 和 `Vercel-CDN-Cache-Control`；其余请求（POST、调试形 `?name=&type=`、`ecs=client`、错误响应）仍是 `no-store`。密钥不匹配返回 `404`，触发限流返回 `429`，两个上游都失败返回 `SERVFAIL` 报文。
 
 ## 配置项
 
@@ -51,6 +51,8 @@ wrangler.jsonc      ← Workers 配置
 | `UPSTREAM_FALLBACK` | 否 | `https://dns12.quad9.net/dns-query` | 备用上游（Quad9 无威胁拦截 + ECS） |
 | `UPSTREAM_TIMEOUT_MS` | 否 | `3000` | 单个上游超时（毫秒） |
 | `RATE_PER_MIN` | 否 | `120` | 每客户端 IP 每分钟请求上限 |
+| `CDN_TTL_MIN` | 否 | `30` | Vercel 边缘缓存最短 TTL（秒） |
+| `CDN_TTL_MAX` | 否 | `300` | Vercel 边缘缓存最长 TTL（秒），避免长时间返回旧结果 |
 | `ECS_MODE` | 否 | `off` | `off` 只透传调用方 ECS；`client` 按客户端公网 IP 注入；`fixed` 注入 `ECS_SUBNET` |
 | `ECS_SUBNET` | `ECS_MODE=fixed` 时必填 | 无 | 固定 ECS 网段，如 `1.2.3.0/24` 或 `240e:1234:5678::/48`；不写前缀时 IPv4 默认 `/24`、IPv6 默认 `/48` |
 
@@ -72,7 +74,7 @@ https://<地址>/<DOH_SECRET>/dns-query?ecs=client
 
 规则：
 
-- `?ecs=client` 只在查询没有 ECS 时注入；调用方已经带 ECS（包括 source-prefix `0` 的 opt-out）时原样保留。
+- `?ecs=client` 只在查询没有 ECS 时注入；调用方已经带 ECS（包括 source-prefix `0` 的 opt-out）时原样保留。它按客户端 IP 注入，Vercel 边缘缓存键里没有客户端 IP，因此这类请求**不做 CDN 缓存**。
 - `?ecs=<网段>` 是显式指定，会替换调用方自带 ECS；非法网段返回 `400`。
 - `?ecs=off` 会移除调用方自带 ECS，适合某个上游组强制不要 ECS 的场景。
 - URL 参数优先于 `ECS_MODE`。整个部署都只服务 ECS 组时，也可设置 `ECS_MODE=client`，或用 `ECS_MODE=fixed` + `ECS_SUBNET` 固定网段。
@@ -84,7 +86,7 @@ https://<地址>/<DOH_SECRET>/dns-query?ecs=client
 1. 把仓库导入 Vercel，Framework Preset 选 **Other**（无构建步骤）。
 2. Settings → Environment Variables 添加 `DOH_SECRET`（其余变量可选）。
 3. 加完变量后 **Redeploy 一次**，环境变量才会生效。
-4. Settings → Functions → Function Region 选 **Tokyo (hnd1)**。`vercel.json` 已写 `regions: ["hnd1"]`，默认区域是美国东部，不改会多出约 200ms。香港（hkg1）虽然也在区域列表里，但底层是 AWS opt-in 区，对等质量与容量优先级都靠后，晚高峰抖动明显，不建议用。
+4. Settings → Functions → Function Region 选 **Hong Kong (hkg1)**。`vercel.json` 已写 `regions: ["hkg1"]`，默认区域是美国东部，不改会多出约 200ms。香港离大陆用户最近，配合下面的边缘缓存，命中时直接在香港 PoP 返回、不回源函数；未命中时函数也在香港本地执行，不再绕东京（hnd1）。代价是 hkg1 底层为 AWS opt-in 区，对等质量与容量优先级低于东京，晚高峰可能有抖动，如观察到延迟不稳可随时切回 `hnd1`。
 5. 部署完成后地址为 `https://<项目名>.vercel.app/<DOH_SECRET>/dns-query`。
 
 ## 部署到 Cloudflare Workers
@@ -119,11 +121,11 @@ Vercel 侧对应 `vercel dev`。查看线上日志用 `npx wrangler tail`。
 | | Vercel Hobby | Cloudflare Workers Free |
 |---|---|---|
 | 额度 | 100 万调用/月、100GB 带宽、4 CPU 小时/月，超额暂停不扣费 | 10 万请求/天，CPU 10ms/次，超额返回 1027 |
-| 出口位置 | 可固定为 `hnd1` 东京，延迟可预期 | 离客户端最近的边缘节点，不固定 |
+| 出口位置 | 可固定为 `hkg1` 香港，离大陆用户近；边缘缓存命中时不进函数 | 离客户端最近的边缘节点，不固定 |
 | 自定义域名 | 支持 CNAME 接入任意 DNS | 要求域名 NS 托管在 Cloudflare |
 | 日志 | Dashboard → Logs | Workers Logs + `wrangler tail` |
 
-个人量级（每天几千次查询）在两边都远低于额度。想延迟数字稳定选 Vercel 固定区域；想到上游链路更短、排障更方便选 Workers；也可以两个都部署，在上游配置里互为主备。
+个人量级（每天几千次查询）在两边都远低于额度。当前主线路是 Vercel + 香港区域，兼顾大陆延迟和边缘缓存；Workers 仅作备份，配置与 Vercel 侧保持同步，需要时 `npx wrangler deploy` 即可启用。也可以两个都部署，在上游配置里互为主备——当作纯代理使用时仍需留意 Workers 的平台条款风险。
 
 ## 验证部署
 

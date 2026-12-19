@@ -48,6 +48,7 @@ module.exports = async (req, res) => {
     secret: url.searchParams.get('secret') || (req.query && req.query.secret) || '',
     body: () => readNodeBody(req),
     env: process.env,
+    platform: 'vercel', // 启用 Vercel 边缘缓存头（GET + ID=0 + 无 client ECS）
   });
 
   for (const [k, v] of Object.entries(out.headers)) res.setHeader(k, v);
